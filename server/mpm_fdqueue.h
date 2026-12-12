@@ -62,6 +62,15 @@ AP_DECLARE(void) ap_queue_info_push_pool(fd_queue_info_t *queue_info,
                                          apr_pool_t *pool_to_recycle);
 AP_DECLARE(void) ap_queue_info_free_idle_pools(fd_queue_info_t *queue_info);
 
+/* Keep pool from being cleared while a thread is still in connection
+ * output. arm once per ptrans lifetime. release from close: returns
+ * non-zero if the caller must push the pool itself (no guard, or the
+ * guard was not armed). Returns zero when the pool was just pushed or
+ * an output thread will push it after ap_conn_output_exit. */
+AP_DECLARE(void) ap_conn_pool_guard_arm(fd_queue_info_t *queue_info,
+                                        apr_pool_t *pool);
+AP_DECLARE(int) ap_conn_pool_guard_release(apr_pool_t *pool);
+
 struct timer_event_t
 {
     APR_RING_ENTRY(timer_event_t) link;

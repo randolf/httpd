@@ -175,6 +175,23 @@ AP_DECLARE(apr_bucket *) ap_bucket_eoc_make(apr_bucket *b);
  */
 AP_DECLARE(apr_bucket *) ap_bucket_eoc_create(apr_bucket_alloc_t *list);
 
+/**
+ * Mark this thread as inside connection output that uses c->pool.
+ * close of the connection will not recycle that pool until every
+ * enter has been matched by ap_conn_output_exit. No-op when the MPM
+ * did not arm a guard for the pool.
+ * @param c The connection
+ */
+AP_DECLARE(void) ap_conn_output_enter(conn_rec *c);
+
+/**
+ * Matching exit for ap_conn_output_enter. Must be the last use of
+ * pool memory from this output call: if close is already waiting and
+ * this is the last exit, the pool is recycled before this returns.
+ * @param c The connection
+ */
+AP_DECLARE(void) ap_conn_output_exit(conn_rec *c);
+
 #ifdef __cplusplus
 }
 #endif

@@ -456,6 +456,7 @@ static int ssl_hook_Access_classic(request_rec *r, SSLSrvConfigRec *sc, SSLDirCo
     SSLSrvConfigRec *hssc       = handshakeserver? mySrvConfig(handshakeserver) : NULL;
     SSL_CTX *ctx = ssl ? SSL_get_SSL_CTX(ssl) : NULL;
     BOOL renegotiate = FALSE, renegotiate_quick = FALSE;
+    int hold_output = 0;
     X509 *peercert;
     X509_STORE *cert_store = NULL;
     X509_STORE_CTX *cert_store_ctx;
@@ -955,6 +956,12 @@ static int ssl_hook_Access_classic(request_rec *r, SSLSrvConfigRec *sc, SSLDirCo
              * handshake to proceed. */
             modssl_set_reneg_state(sslconn, RENEG_ALLOW);
 
+            /* Same hold as the input filter: SSL_do_handshake and
+             * SSL_peek re-enter the write BIO. Keep the count above
+             * zero until both have returned. */
+            ap_conn_output_enter(r->connection);
+            hold_output = 1;
+
             SSL_renegotiate(ssl);
             SSL_do_handshake(ssl);
 
@@ -964,6 +971,8 @@ static int ssl_hook_Access_classic(request_rec *r, SSLSrvConfigRec *sc, SSLDirCo
                 ssl_log_ssl_error(SSLLOG_MARK, APLOG_ERR, r->server);
 
                 r->connection->keepalive = AP_CONN_CLOSE;
+                ap_conn_output_exit(r->connection);
+                hold_output = 0;
                 return HTTP_FORBIDDEN;
             }
 
@@ -988,6 +997,8 @@ static int ssl_hook_Access_classic(request_rec *r, SSLSrvConfigRec *sc, SSLDirCo
                 ssl_log_ssl_error(SSLLOG_MARK, APLOG_ERR, r->server);
 
                 r->connection->keepalive = AP_CONN_CLOSE;
+                ap_conn_output_exit(r->connection);
+                hold_output = 0;
                 return HTTP_FORBIDDEN;
             }
 
@@ -1005,6 +1016,10 @@ static int ssl_hook_Access_classic(request_rec *r, SSLSrvConfigRec *sc, SSLDirCo
              * verification was not satisfied: a certificate answered late
              * would otherwise be processed against the next request. */
             r->connection->keepalive = AP_CONN_CLOSE;
+            if (hold_output) {
+                ap_conn_output_exit(r->connection);
+                hold_output = 0;
+            }
             return rc;
         }
 
@@ -1019,6 +1034,10 @@ static int ssl_hook_Access_classic(request_rec *r, SSLSrvConfigRec *sc, SSLDirCo
                              "access to %s denied using cipher %s",
                               r->filename,
                               SSL_CIPHER_get_name(cipher));
+                if (hold_output) {
+                    ap_conn_output_exit(r->connection);
+                    hold_output = 0;
+                }
                 return HTTP_FORBIDDEN;
             }
         }
@@ -1028,6 +1047,9 @@ static int ssl_hook_Access_classic(request_rec *r, SSLSrvConfigRec *sc, SSLDirCo
         }
     }
 
+    if (hold_output) {
+        ap_conn_output_exit(r->connection);
+    }
     return DECLINED;
 }
 
@@ -1104,6 +1126,10 @@ static int ssl_hook_Access_modern(request_rec *r, SSLSrvConfigRec *sc, SSLDirCon
 
             SSL_set_verify(ssl, vmode_needed, ssl_callback_SSLVerify);
 
+            /* Keep the connection pool through the post-handshake
+             * writes and the SSL_peek that follows them. */
+            ap_conn_output_enter(r->connection);
+
             if (SSL_verify_client_post_handshake(ssl) != 1) {
                 ap_log_rerror(APLOG_MARK, APLOG_ERR, 0, r, APLOGNO(10158)
                               "cannot perform post-handshake authentication");
@@ -1112,6 +1138,7 @@ static int ssl_hook_Access_modern(request_rec *r, SSLSrvConfigRec *sc, SSLDirCon
                                "Reason: Cannot perform Post-Handshake Authentication.<br />");
                 SSL_set_verify(ssl, vmode_inplace, NULL);
                 r->connection->keepalive = AP_CONN_CLOSE;
+                ap_conn_output_exit(r->connection);
                 return HTTP_FORBIDDEN;
             }
 
@@ -1132,8 +1159,10 @@ static int ssl_hook_Access_modern(request_rec *r, SSLSrvConfigRec *sc, SSLDirCon
                  * late would otherwise be processed against the next
                  * request. */
                 r->connection->keepalive = AP_CONN_CLOSE;
+                ap_conn_output_exit(r->connection);
                 return rc;
             }
+            ap_conn_output_exit(r->connection);
         }
     }
 

@@ -966,7 +966,12 @@ static void close_connection(event_conn_state_t *cs)
     /* Ours again either way, see unpublish_worker_socket() */
     (void)unpublish_worker_socket(cs);
     close_socket_nonblocking(cs->pfd.desc.s);
-    ap_queue_info_push_pool(worker_queue_info, cs->p);
+    /* Do not clear ptrans while an output filter is still between
+     * ap_pass_brigade and storing its status. That thread pushes the
+     * pool when it drops the last reference. */
+    if (ap_conn_pool_guard_release(cs->p)) {
+        ap_queue_info_push_pool(worker_queue_info, cs->p);
+    }
 }
 
 /* Shutdown the connection in case of timeout, error or resources shortage.
@@ -1081,6 +1086,16 @@ static void update_reqevents_from_sense(event_conn_state_t *cs,
     cs->pfd.reqevents |= APR_POLLERR;
 }
 
+/* Matched with ap_conn_output_enter in process_socket. Cleared before
+ * the exit so a pool cleanup cannot re-enter and exit twice. */
+static void process_socket_release_output(conn_rec *c, int *held)
+{
+    if (*held) {
+        *held = 0;
+        ap_conn_output_exit(c);
+    }
+}
+
 /*
  * process one connection in the worker
  */
@@ -1094,6 +1109,7 @@ static void process_socket(apr_thread_t *thd, apr_pool_t * p, apr_socket_t * soc
     apr_status_t rv;
     int rc = OK;
     int wakeup;
+    int output_held = 0;
 
     if (cs == NULL) {           /* This is a new connection */
         listener_poll_type *pt = apr_pcalloc(p, sizeof(*pt));
@@ -1123,6 +1139,13 @@ static void process_socket(apr_thread_t *thd, apr_pool_t * p, apr_socket_t * soc
         pt->baton = cs;
         cs->pfd.client_data = pt;
         apr_pool_pre_cleanup_register(p, cs, ptrans_pre_cleanup);
+        ap_conn_pool_guard_arm(worker_queue_info, p);
+        /* Hold until this call returns. mod_ssl's own holds drop between
+         * SSL_read and SSL_write, and close_connection recycles ptrans in
+         * that gap while this worker is about to enter the write BIO again.
+         * Lingering close's close_notify runs before the matching exit. */
+        ap_conn_output_enter(c);
+        output_held = 1;
         TO_QUEUE_ELEM_INIT(cs);
         publish_worker_socket(cs, my_thread_num);
 
@@ -1133,6 +1156,7 @@ static void process_socket(apr_thread_t *thd, apr_pool_t * p, apr_socket_t * soc
             ap_log_cerror(APLOG_MARK, APLOG_DEBUG, 0, c, APLOGNO(00469)
                           "process_socket: connection aborted");
             close_connection(cs);
+            process_socket_release_output(c, &output_held);
             return;
         }
 
@@ -1154,6 +1178,8 @@ static void process_socket(apr_thread_t *thd, apr_pool_t * p, apr_socket_t * soc
     }
     else {
         c = cs->c;
+        ap_conn_output_enter(c);
+        output_held = 1;
         publish_worker_socket(cs, my_thread_num);
         ap_update_sb_handle(cs->sbh, my_child_num, my_thread_num);
         notify_resume(cs, 0);
@@ -1256,6 +1282,7 @@ static void process_socket(apr_thread_t *thd, apr_pool_t * p, apr_socket_t * soc
         if (!unpublish_worker_socket(cs)) {
             /* The child is exiting, close rather than hand it over */
             close_connection(cs);
+            process_socket_release_output(c, &output_held);
             return;
         }
         apr_thread_mutex_lock(timeout_mutex);
@@ -1277,6 +1304,7 @@ static void process_socket(apr_thread_t *thd, apr_pool_t * p, apr_socket_t * soc
                 wakeup_listener();
             }
         }
+        process_socket_release_output(c, &output_held);
         return;
     }
 
@@ -1312,6 +1340,7 @@ static void process_socket(apr_thread_t *thd, apr_pool_t * p, apr_socket_t * soc
             if (!unpublish_worker_socket(cs)) {
                 /* The child is exiting, close rather than hand it over */
                 close_connection(cs);
+                process_socket_release_output(c, &output_held);
                 return;
             }
             apr_thread_mutex_lock(timeout_mutex);
@@ -1333,6 +1362,7 @@ static void process_socket(apr_thread_t *thd, apr_pool_t * p, apr_socket_t * soc
                     wakeup_listener();
                 }
             }
+            process_socket_release_output(c, &output_held);
             return;
         }
         if (c->keepalive != AP_CONN_KEEPALIVE || c->aborted) {
@@ -1371,6 +1401,7 @@ static void process_socket(apr_thread_t *thd, apr_pool_t * p, apr_socket_t * soc
         if (!unpublish_worker_socket(cs)) {
             /* The child is exiting, close rather than hand it over */
             close_connection(cs);
+            process_socket_release_output(c, &output_held);
             return;
         }
         apr_thread_mutex_lock(timeout_mutex);
@@ -1392,6 +1423,7 @@ static void process_socket(apr_thread_t *thd, apr_pool_t * p, apr_socket_t * soc
                 wakeup_listener();
             }
         }
+        process_socket_release_output(c, &output_held);
         return;
     }
 
@@ -1403,12 +1435,14 @@ static void process_socket(apr_thread_t *thd, apr_pool_t * p, apr_socket_t * soc
         (void)unpublish_worker_socket(cs);
         apr_atomic_inc32(&suspended_count);
         notify_suspend(cs);
+        process_socket_release_output(c, &output_held);
         return;
     }
 
  lingering_close:
     /* CONN_STATE_LINGER[_*] fall through process_lingering_close() */
     process_lingering_close(cs);
+    process_socket_release_output(c, &output_held);
 }
 
 /* conns_this_child has gone to zero or below.  See if the admin coded
@@ -2138,9 +2172,20 @@ static void * APR_THREAD_FUNC listener_thread(apr_thread_t * thd, void *dummy)
                     if (ptrans == NULL) {
                         /* create a new transaction pool for each accepted socket */
                         apr_allocator_t *allocator = NULL;
+                        apr_thread_mutex_t *mutex = NULL;
 
                         rc = apr_allocator_create(&allocator);
                         if (rc == APR_SUCCESS) {
+                            /* The mutex has to outlive apr_pool_clear(), which
+                             * recycles ptrans. It is allocated from pconns.
+                             * A pool that is destroyed instead of recycled
+                             * leaks the mutex until the child exits. */
+                            rc = apr_thread_mutex_create(&mutex,
+                                                         APR_THREAD_MUTEX_DEFAULT,
+                                                         pconns);
+                        }
+                        if (rc == APR_SUCCESS) {
+                            apr_allocator_mutex_set(allocator, mutex);
                             apr_allocator_max_free_set(allocator,
                                                        ap_max_mem_free);
                             rc = apr_pool_create_ex(&ptrans, pconns, NULL,
@@ -2155,7 +2200,11 @@ static void * APR_THREAD_FUNC listener_thread(apr_thread_t * thd, void *dummy)
                                          ap_server_conf, APLOGNO(03097)
                                          "Failed to create transaction pool");
                             if (allocator) {
+                                apr_allocator_mutex_set(allocator, NULL);
                                 apr_allocator_destroy(allocator);
+                            }
+                            if (mutex) {
+                                apr_thread_mutex_destroy(mutex);
                             }
                             resource_shortage = 1;
                             signal_threads(ST_GRACEFUL);

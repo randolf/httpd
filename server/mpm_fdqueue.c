@@ -15,6 +15,7 @@
  */
 
 #include "mpm_fdqueue.h"
+#include "http_connection.h"
 
 #if APR_HAS_THREADS
 
@@ -247,6 +248,107 @@ void ap_queue_info_push_pool(fd_queue_info_t *queue_info,
         if (apr_atomic_casptr((void *)&queue_info->recycled_pools,
                               new_recycle, next) == next)
             break;
+    }
+}
+
+/* High bit: close_connection is waiting to recycle the pool.
+ * Low bits: threads currently inside connection output. */
+#define AP_CONN_GUARD_CLOSE 0x80000000u
+
+static const char conn_pool_guard_key[] = "conn_pool_guard";
+
+struct ap_conn_pool_guard {
+    volatile apr_uint32_t state;
+    fd_queue_info_t *queue_info;
+    apr_pool_t *pool;
+};
+
+static struct ap_conn_pool_guard *conn_pool_guard_get(apr_pool_t *pool)
+{
+    struct ap_conn_pool_guard *guard = NULL;
+
+    if (pool != NULL) {
+        apr_pool_userdata_get((void **)&guard, conn_pool_guard_key, pool);
+    }
+    return guard;
+}
+
+static void conn_pool_guard_push(struct ap_conn_pool_guard *guard)
+{
+    fd_queue_info_t *queue_info = guard->queue_info;
+    apr_pool_t *pool = guard->pool;
+
+    /* Only the thread that observed "close requested" and "no output
+     * users" calls this. Do not touch guard after the clear. */
+    ap_queue_info_push_pool(queue_info, pool);
+}
+
+void ap_conn_pool_guard_arm(fd_queue_info_t *queue_info, apr_pool_t *pool)
+{
+    struct ap_conn_pool_guard *guard;
+
+    if (queue_info == NULL || pool == NULL) {
+        return;
+    }
+    guard = apr_pcalloc(pool, sizeof(*guard));
+    guard->queue_info = queue_info;
+    guard->pool = pool;
+    apr_pool_userdata_set(guard, conn_pool_guard_key, NULL, pool);
+}
+
+int ap_conn_pool_guard_release(apr_pool_t *pool)
+{
+    struct ap_conn_pool_guard *guard = conn_pool_guard_get(pool);
+    apr_uint32_t old;
+
+    if (guard == NULL) {
+        return 1;
+    }
+
+    do {
+        old = apr_atomic_read32(&guard->state);
+        if (old & AP_CONN_GUARD_CLOSE) {
+            return 0;
+        }
+    } while (apr_atomic_cas32(&guard->state, old | AP_CONN_GUARD_CLOSE, old)
+             != old);
+
+    if ((old & ~AP_CONN_GUARD_CLOSE) == 0) {
+        conn_pool_guard_push(guard);
+    }
+    return 0;
+}
+
+void ap_conn_output_enter(conn_rec *c)
+{
+    struct ap_conn_pool_guard *guard;
+
+    if (c == NULL) {
+        return;
+    }
+    guard = conn_pool_guard_get(c->pool);
+    if (guard != NULL) {
+        apr_atomic_inc32(&guard->state);
+    }
+}
+
+void ap_conn_output_exit(conn_rec *c)
+{
+    struct ap_conn_pool_guard *guard;
+    apr_uint32_t old;
+
+    if (c == NULL) {
+        return;
+    }
+    guard = conn_pool_guard_get(c->pool);
+    if (guard == NULL) {
+        return;
+    }
+
+    /* add32 returns the value before the subtract. */
+    old = apr_atomic_add32(&guard->state, (apr_uint32_t)-1);
+    if ((old & ~AP_CONN_GUARD_CLOSE) == 1 && (old & AP_CONN_GUARD_CLOSE)) {
+        conn_pool_guard_push(guard);
     }
 }
 

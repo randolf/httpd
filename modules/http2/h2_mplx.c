@@ -207,6 +207,7 @@ static void m_stream_cleanup(h2_mplx *m, h2_stream *stream)
 static h2_c2_transit *c2_transit_create(h2_mplx *m)
 {
     apr_allocator_t *allocator;
+    apr_thread_mutex_t *mutex;
     apr_pool_t *ptrans;
     h2_c2_transit *transit;
     apr_status_t rv;
@@ -214,7 +215,8 @@ static h2_c2_transit *c2_transit_create(h2_mplx *m)
     /* We create a pool with its own allocator to be used for
      * processing a request. This is the only way to have the processing
      * independent of its parent pool in the sense that it can work in
-     * another thread.
+     * another thread. h2_c2_create() then makes a subpool, so the
+     * connection thread and the worker thread share this allocator.
      */
 
     rv = apr_allocator_create(&allocator);
@@ -233,6 +235,16 @@ static h2_c2_transit *c2_transit_create(h2_mplx *m)
     apr_allocator_owner_set(allocator, ptrans);
     apr_pool_abort_set(abort_on_oom, ptrans);
     apr_pool_tag(ptrans, "h2_c2_transit");
+
+    /* Bucket-block growth uses this allocator from both threads. The
+     * pool is destroyed, not cleared, so the mutex can live here and
+     * be released with the pool. */
+    rv = apr_thread_mutex_create(&mutex, APR_THREAD_MUTEX_DEFAULT, ptrans);
+    if (rv != APR_SUCCESS) {
+        ap_abort_on_oom();
+        return NULL; /* should never be reached. */
+    }
+    apr_allocator_mutex_set(allocator, mutex);
 
     transit = apr_pcalloc(ptrans, sizeof(*transit));
     transit->pool = ptrans;

@@ -150,8 +150,12 @@ static int bio_filter_out_flush(BIO *bio)
 {
     bio_filter_out_ctx_t *outctx = (bio_filter_out_ctx_t *)BIO_get_data(bio);
     apr_bucket *e;
+    conn_rec *c = outctx->c;
+    int rc;
 
-    ap_log_cerror(APLOG_MARK, APLOG_TRACE6, 0, outctx->c,
+    ap_conn_output_enter(c);
+
+    ap_log_cerror(APLOG_MARK, APLOG_TRACE6, 0, c,
                   "bio_filter_out_write: flush");
 
     AP_DEBUG_ASSERT(APR_BRIGADE_EMPTY(outctx->bb));
@@ -159,7 +163,10 @@ static int bio_filter_out_flush(BIO *bio)
     e = apr_bucket_flush_create(outctx->bb->bucket_alloc);
     APR_BRIGADE_INSERT_TAIL(outctx->bb, e);
 
-    return bio_filter_out_pass(outctx);
+    rc = bio_filter_out_pass(outctx);
+    /* Last use of outctx. Exit may recycle c->pool. */
+    ap_conn_output_exit(c);
+    return rc;
 }
 
 static int bio_filter_create(BIO *bio)
@@ -204,19 +211,23 @@ static int bio_filter_out_write(BIO *bio, const char *in, int inl)
 {
     bio_filter_out_ctx_t *outctx = (bio_filter_out_ctx_t *)BIO_get_data(bio);
     apr_bucket *e;
+    conn_rec *c = outctx->c;
     int need_flush;
+    int rc;
 
+    ap_conn_output_enter(c);
     BIO_clear_retry_flags(bio);
 
 #ifndef SSL_OP_NO_RENEGOTIATION
     /* Abort early if the client has initiated a renegotiation. */
     if (outctx->filter_ctx->config->reneg_state == RENEG_ABORT) {
         outctx->rc = APR_ECONNABORTED;
-        return -1;
+        rc = -1;
+        goto out;
     }
 #endif
 
-    ap_log_cerror(APLOG_MARK, APLOG_TRACE6, 0, outctx->c,
+    ap_log_cerror(APLOG_MARK, APLOG_TRACE6, 0, c,
                   "bio_filter_out_write: %i bytes", inl);
 
     /* Use a transient bucket for the output data - any downstream
@@ -244,11 +255,11 @@ static int bio_filter_out_write(BIO *bio, const char *in, int inl)
         APR_BRIGADE_INSERT_TAIL(outctx->bb, e);
     }
 
-    if (bio_filter_out_pass(outctx) < 0) {
-        return -1;
-    }
-
-    return inl;
+    rc = (bio_filter_out_pass(outctx) < 0) ? -1 : inl;
+out:
+    /* Last use of outctx. Exit may recycle c->pool. */
+    ap_conn_output_exit(c);
+    return rc;
 }
 
 static long bio_filter_out_ctrl(BIO *bio, int cmd, long num, void *ptr)
@@ -906,6 +917,8 @@ static apr_status_t ssl_filter_write(ap_filter_t *f,
         return APR_EGENERAL;
     }
 
+    ap_conn_output_enter(f->c);
+
     ap_log_cerror(APLOG_MARK, APLOG_TRACE6, 0, f->c,
                   "ssl_filter_write: %"APR_SIZE_T_FMT" bytes", len);
 
@@ -978,7 +991,12 @@ static apr_status_t ssl_filter_write(ap_filter_t *f,
 
         outctx->rc = APR_EGENERAL;
     }
-    return outctx->rc;
+    {
+        apr_status_t rc = outctx->rc;
+        /* Last use of outctx. Exit may recycle f->c->pool. */
+        ap_conn_output_exit(f->c);
+        return rc;
+    }
 }
 
 /* Just use a simple request.  Any request will work for this, because
@@ -1177,10 +1195,12 @@ static void ssl_filter_io_shutdown(ssl_filter_ctx_t *filter_ctx,
      * So defer freeing the SSL * and the peer certificate to the pool
      * cleanup (ssl_io_filter_cleanup), and leave sslconn->ssl pointing at
      * the shut-down (but still allocated) object.  Clearing filter_ctx->pssl
-     * stops the filters from using it in the meantime.  On an outgoing
-     * (proxy) connection there are no such worker threads, and connection
-     * reuse in ssl_hook_ssl_bind_outgoing() keys off sslconn->ssl, so free
-     * immediately there as before. */
+     * stops the filters from using it in the meantime.  Detach the filter
+     * BIOs here, on this thread, so that deferred SSL_free cannot write
+     * through them while the connection pool is being cleared.  On an
+     * outgoing (proxy) connection there are no such worker threads, and
+     * connection reuse in ssl_hook_ssl_bind_outgoing() keys off sslconn->ssl,
+     * so free immediately there as before. */
     filter_ctx->pssl = NULL; /* so filters know we've been shutdown */
     if (c->outgoing) {
         if (sslconn->client_cert) {
@@ -1189,6 +1209,22 @@ static void ssl_filter_io_shutdown(ssl_filter_ctx_t *filter_ctx,
         }
         SSL_free(ssl);
         sslconn->ssl = NULL;
+    }
+    else if (filter_ctx->pbioRead != NULL || filter_ctx->pbioWrite != NULL) {
+        bio_filter_in_ctx_t *inctx = NULL;
+
+        if (filter_ctx->pbioRead != NULL) {
+            inctx = (bio_filter_in_ctx_t *)BIO_get_data(filter_ctx->pbioRead);
+        }
+        if (inctx != NULL) {
+            inctx->ssl = NULL;
+            inctx->bio_out = NULL;
+        }
+        /* Frees the filter BIOs. bio_filter_destroy does not touch the
+         * brigade. close_notify has already been written. */
+        SSL_set_bio(ssl, NULL, NULL);
+        filter_ctx->pbioRead = NULL;
+        filter_ctx->pbioWrite = NULL;
     }
 
     if (abortive) {
@@ -1679,19 +1715,30 @@ static apr_status_t ssl_io_filter_input(ap_filter_t *f,
     inctx->mode = mode;
     inctx->block = block;
 
+    /* Hold across this whole call. SSL_accept, SSL_connect and SSL_read
+     * invoke the write BIO more than once, and each BIO callback drops
+     * its own count on return. Without this hold, close_connection can
+     * recycle c->pool between those callbacks and the next outctx->rc
+     * store lands on whatever reused that chunk. The output filter takes
+     * the same hold around SSL_write. Exit is the last use of c here. */
+    ap_conn_output_enter(f->c);
+
     /* XXX: we could actually move ssl_io_filter_handshake to an
      * ap_hook_process_connection but would still need to call it for
      * AP_MODE_INIT for protocols that may upgrade the connection
      * rather than have SSLEngine On configured.
      */
     if ((status = ssl_io_filter_handshake(inctx->filter_ctx)) != APR_SUCCESS) {
-        return ssl_io_filter_error(inctx, bb, status, is_init);
+        status = ssl_io_filter_error(inctx, bb, status, is_init);
+        ap_conn_output_exit(f->c);
+        return status;
     }
 
     if (is_init) {
         /* protocol module needs to handshake before sending
          * data to client (e.g. NNTP or FTP)
          */
+        ap_conn_output_exit(f->c);
         return APR_SUCCESS;
     }
 
@@ -1739,7 +1786,9 @@ static apr_status_t ssl_io_filter_input(ap_filter_t *f,
 
     /* Handle custom errors. */
     if (status != APR_SUCCESS) {
-        return ssl_io_filter_error(inctx, bb, status, 0);
+        status = ssl_io_filter_error(inctx, bb, status, 0);
+        ap_conn_output_exit(f->c);
+        return status;
     }
 
     /* Create a transient bucket out of the decrypted data. */
@@ -1749,6 +1798,7 @@ static apr_status_t ssl_io_filter_input(ap_filter_t *f,
         APR_BRIGADE_INSERT_TAIL(bb, bucket);
     }
 
+    ap_conn_output_exit(f->c);
     return APR_SUCCESS;
 }
 
@@ -1994,9 +2044,10 @@ static apr_status_t ssl_io_filter_output(ap_filter_t *f,
     ssl_filter_ctx_t *filter_ctx = f->ctx;
     bio_filter_in_ctx_t *inctx;
     bio_filter_out_ctx_t *outctx;
+    conn_rec *c = f->c;
     apr_read_type_e rblock = APR_NONBLOCK_READ;
 
-    if (f->c->aborted) {
+    if (c->aborted) {
         apr_brigade_cleanup(bb);
         return APR_ECONNABORTED;
     }
@@ -2008,6 +2059,7 @@ static apr_status_t ssl_io_filter_output(ap_filter_t *f,
 
     inctx = (bio_filter_in_ctx_t *)BIO_get_data(filter_ctx->pbioRead);
     outctx = (bio_filter_out_ctx_t *)BIO_get_data(filter_ctx->pbioWrite);
+    ap_conn_output_enter(c);
 
     /* When we are the writer, we must initialize the inctx
      * mode so that we block for any required ssl input, because
@@ -2017,7 +2069,8 @@ static apr_status_t ssl_io_filter_output(ap_filter_t *f,
     inctx->block = APR_BLOCK_READ;
 
     if ((status = ssl_io_filter_handshake(filter_ctx)) != APR_SUCCESS) {
-        return ssl_io_filter_error(inctx, bb, status, 0);
+        status = ssl_io_filter_error(inctx, bb, status, 0);
+        goto out;
     }
 
     while (!APR_BRIGADE_EMPTY(bb) && status == APR_SUCCESS) {
@@ -2073,6 +2126,9 @@ static apr_status_t ssl_io_filter_output(ap_filter_t *f,
 
     }
 
+out:
+    /* Last use of outctx. Exit may recycle c->pool. */
+    ap_conn_output_exit(c);
     return status;
 }
 
